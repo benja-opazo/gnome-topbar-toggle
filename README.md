@@ -68,15 +68,17 @@ Right-click the tray icon:
 | --- | --- |
 | `🧠 claude.sh · <id>` | Shows what this toggle runs |
 | **▶ Run** / **■ Stop** | Runs the target, or stops the current run |
-| **Mode** | How a run is tracked (see below) |
-| **Choose Script…** | Pick a script (executable files with a shebang run directly, anything else through `bash`) |
-| **Choose Application…** | Pick an installed application instead of a script |
-| **Edit Script** | Open the script in the default text editor |
+| **Mode** | Toggle or Launch (see below) |
+| **Choose Script…** | *Toggle only.* Pick the script (executable files with a shebang run directly, anything else through `bash`) |
+| **Edit Script** | *Toggle only.* Open the script in the default text editor |
+| **Choose Application…** | *Launch only.* Pick an installed application |
 | **Show Log** | Follow the output of the runs in a terminal (`journalctl --user -t bash-toggle-<id>`, with `-` in the id written as `_`) |
 | **Choose Emoji…** | Pick the icon |
 | **Quit** | Close the tray icon. Anything it started keeps running; restarting the tray re-attaches to it |
 
 ### Modes
+
+Each mode has its own target (Toggle a script, Launch an application); both are kept, so switching modes loses nothing.
 
 | Mode | Icon while running | Clicking again | Good for |
 | --- | --- | --- | --- |

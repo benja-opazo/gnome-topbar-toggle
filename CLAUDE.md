@@ -29,8 +29,9 @@ One process per instance id; config in `~/.config/bash-toggle/<id>.json`.
   `cgroup.events` until `populated 0` (`ScopeEmpty`). Stop = `systemctl --user stop <scope>`.
   At startup `find_existing` re-attaches to a live Toggle (`t`) scope of the instance.
   Ids are `[A-Za-z0-9-]`; sid = id with `-` → `_`.
-- `src/config.rs`: `PersistentConfig { emoji, target: Script{path}|App{desktop_id}, mode, recents }`,
-  legacy `script_path` migration, atomic save, corrupt-file backup.
+- `src/config.rs`: `PersistentConfig { emoji, mode, script_path (Toggle), app_id (Launch), recents }`,
+  migration of the intermediate `target` format, atomic save, corrupt-file backup.
+  The menu shows only the current mode's items (`sync_mode_items`).
 - `src/icon.rs`: Pango/Cairo rendering of emoji + status dot.
 - `src/dialogs.rs`: non-blocking script and application choosers (never use `dialog.run()`).
 - `emoji-picker/`: workspace crate with the emoji picker window.

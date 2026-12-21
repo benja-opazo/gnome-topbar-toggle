@@ -38,36 +38,42 @@ impl Mode {
     }
 }
 
-/// What a run executes.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+/// Single-target format of an intermediate version; read only, for migration.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-pub enum Target {
+enum LegacyTarget {
     Script { path: PathBuf },
     App { desktop_id: String },
 }
 
+/// Each mode has its own target: Toggle runs `script_path`, Launch opens
+/// `app_id`. Both are kept, so switching modes loses nothing.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PersistentConfig {
     pub emoji: String,
     #[serde(default)]
-    pub target: Option<Target>,
-    #[serde(default)]
     pub mode: Mode,
+    /// Script run in Toggle mode (same field name as v0.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<PathBuf>,
+    /// Desktop id (e.g. `firefox-esr.desktop`) opened in Launch mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     #[serde(default)]
     pub recents: Vec<String>,
-    /// Legacy field (v0.1). Migrated into `target` on load, never written back.
     #[serde(default, skip_serializing)]
-    script_path: Option<PathBuf>,
+    target: Option<LegacyTarget>,
 }
 
 impl Default for PersistentConfig {
     fn default() -> Self {
         Self {
             emoji: "🚀".to_string(),
-            target: None,
             mode: Mode::default(),
-            recents: Vec::new(),
             script_path: None,
+            app_id: None,
+            recents: Vec::new(),
+            target: None,
         }
     }
 }
@@ -110,11 +116,22 @@ impl PersistentConfig {
     }
 
     fn migrate(&mut self) {
-        if let Some(path) = self.script_path.take() {
-            // v0.1 wrote the relative placeholder "script.sh" when nothing was chosen.
-            if self.target.is_none() && path.is_absolute() {
-                self.target = Some(Target::Script { path });
+        // v0.1 wrote the relative placeholder "script.sh" when nothing was chosen.
+        if self.script_path.as_ref().is_some_and(|p| !p.is_absolute()) {
+            self.script_path = None;
+        }
+        match self.target.take() {
+            Some(LegacyTarget::Script { path }) => {
+                self.script_path.get_or_insert(path);
             }
+            Some(LegacyTarget::App { desktop_id }) => {
+                self.app_id.get_or_insert(desktop_id);
+                // An app was the only target: that is Launch now.
+                if self.script_path.is_none() {
+                    self.mode = Mode::Launch;
+                }
+            }
+            None => {}
         }
     }
 
@@ -145,22 +162,30 @@ fn corrupt(path: &std::path::Path, error: String) -> LoadOutcome {
 mod tests {
     use super::*;
 
-    #[test]
-    fn migrates_legacy_script_path() {
-        let cfg: PersistentConfig =
-            serde_json::from_str(r#"{"emoji":"🧠","script_path":"/a/b.sh","recents":["🧠"]}"#)
-                .unwrap();
-        let mut cfg = cfg;
+    fn parse(json: &str) -> PersistentConfig {
+        let mut cfg: PersistentConfig = serde_json::from_str(json).unwrap();
         cfg.migrate();
-        assert_eq!(
-            cfg.target,
-            Some(Target::Script {
-                path: PathBuf::from("/a/b.sh")
-            })
-        );
+        cfg
+    }
+
+    #[test]
+    fn reads_v01_config() {
+        let cfg = parse(r#"{"emoji":"🧠","script_path":"/a/b.sh","recents":["🧠"]}"#);
+        assert_eq!(cfg.script_path, Some(PathBuf::from("/a/b.sh")));
         assert_eq!(cfg.mode, Mode::Toggle);
-        let out = serde_json::to_string(&cfg).unwrap();
-        assert!(!out.contains("script_path"));
+    }
+
+    #[test]
+    fn migrates_single_target_format() {
+        let cfg =
+            parse(r#"{"emoji":"🧠","target":{"kind":"script","path":"/a/b.sh"},"mode":"toggle"}"#);
+        assert_eq!(cfg.script_path, Some(PathBuf::from("/a/b.sh")));
+        let cfg = parse(
+            r#"{"emoji":"🧮","target":{"kind":"app","desktop_id":"x.desktop"},"mode":"toggle"}"#,
+        );
+        assert_eq!(cfg.app_id.as_deref(), Some("x.desktop"));
+        assert_eq!(cfg.mode, Mode::Launch);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("target"));
     }
 
     #[test]
@@ -172,24 +197,7 @@ mod tests {
 
     #[test]
     fn drops_relative_placeholder() {
-        let mut cfg: PersistentConfig =
-            serde_json::from_str(r#"{"emoji":"🚀","script_path":"script.sh"}"#).unwrap();
-        cfg.migrate();
-        assert_eq!(cfg.target, None);
-    }
-
-    #[test]
-    fn roundtrip_app_target() {
-        let cfg = PersistentConfig {
-            target: Some(Target::App {
-                desktop_id: "firefox.desktop".into(),
-            }),
-            mode: Mode::Launch,
-            ..Default::default()
-        };
-        let back: PersistentConfig =
-            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(back.target, cfg.target);
-        assert_eq!(back.mode, Mode::Launch);
+        let cfg = parse(r#"{"emoji":"🚀","script_path":"script.sh"}"#);
+        assert_eq!(cfg.script_path, None);
     }
 }

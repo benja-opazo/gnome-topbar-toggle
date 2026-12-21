@@ -3,7 +3,7 @@ mod dialogs;
 mod icon;
 mod runner;
 
-use config::{LoadOutcome, Mode, PersistentConfig, Target};
+use config::{LoadOutcome, Mode, PersistentConfig};
 use emoji_picker::{EmojiPicker, EmojiPickerConfig};
 use gtk::gio;
 use gtk::prelude::*;
@@ -41,11 +41,18 @@ enum Phase {
 }
 
 struct MenuItems {
+    menu: Menu,
     info: MenuItem,
     action: MenuItem,
     modes: Vec<(Mode, CheckMenuItem)>,
+    // Mode-specific items, inserted right after the Mode submenu.
+    choose_script: MenuItem,
     edit: MenuItem,
+    choose_app: MenuItem,
 }
+
+/// Position of the first mode-specific item (after info, action, separator, Mode).
+const MODE_ITEMS_POS: usize = 4;
 
 struct App {
     id: String,
@@ -113,7 +120,7 @@ fn main() {
     let (config, outcome) = PersistentConfig::load(&id);
     let (tx, rx) = mpsc::channel();
     let items = build_menu_items();
-    let menu = Menu::new();
+    let menu = items.menu.clone();
     let mode_menu = Submenu::new("Mode", true);
     for (_, item) in &items.modes {
         let _ = mode_menu.append(item);
@@ -123,9 +130,6 @@ fn main() {
         &items.action,
         &PredefinedMenuItem::separator(),
         &mode_menu,
-        &MenuItem::with_id("choose_script", "Choose Script…", true, None),
-        &MenuItem::with_id("choose_app", "Choose Application…", true, None),
-        &items.edit,
         &MenuItem::with_id("show_log", "Show Log", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("select_emoji", "Choose Emoji…", true, None),
@@ -167,12 +171,13 @@ fn main() {
         env_remove,
     }));
     app.borrow().refresh_ui();
+    app.borrow().sync_mode_items();
 
     match outcome {
         LoadOutcome::Loaded => {}
         LoadOutcome::Missing => app.borrow().notify(
             "New toggle",
-            "Right-click the icon → Choose Script… or Choose Application…",
+            "Right-click the icon → Choose Script… (or Mode → Launch to open an application)",
         ),
         LoadOutcome::Corrupt { backup, error } => {
             let where_ = match backup {
@@ -203,6 +208,7 @@ fn main() {
 
 fn build_menu_items() -> MenuItems {
     MenuItems {
+        menu: Menu::new(),
         info: MenuItem::with_id("info", "", false, None),
         action: MenuItem::with_id("action", "▶ Run", true, None),
         modes: Mode::ALL
@@ -214,7 +220,9 @@ fn build_menu_items() -> MenuItems {
                 )
             })
             .collect(),
+        choose_script: MenuItem::with_id("choose_script", "Choose Script…", true, None),
         edit: MenuItem::with_id("edit_script", "Edit Script", true, None),
+        choose_app: MenuItem::with_id("choose_app", "Choose Application…", true, None),
     }
 }
 
@@ -238,19 +246,20 @@ fn handle_menu(app: &Shared, picker: &EmojiPicker, id: &str) {
     match id {
         "action" => App::on_action(app),
         "choose_script" => {
-            let current = match &app.borrow().config.target {
-                Some(Target::Script { path }) => Some(path.clone()),
-                _ => None,
-            };
+            let current = app.borrow().config.script_path.clone();
             let app = Rc::clone(app);
             dialogs::choose_script(current.as_deref(), move |path| {
-                app.borrow_mut().set_target(Target::Script { path });
+                let mut a = app.borrow_mut();
+                a.config.script_path = Some(path);
+                a.target_changed();
             });
         }
         "choose_app" => {
             let app = Rc::clone(app);
             dialogs::choose_app(move |desktop_id| {
-                app.borrow_mut().set_target(Target::App { desktop_id });
+                let mut a = app.borrow_mut();
+                a.config.app_id = Some(desktop_id);
+                a.target_changed();
             });
         }
         "edit_script" => app.borrow().edit_script(),
@@ -294,16 +303,39 @@ impl App {
         }
     }
 
+    /// What the current mode runs: the script (Toggle) or the app (Launch).
     fn target_label(&self) -> String {
-        match &self.config.target {
-            None => "No script or app chosen".into(),
-            Some(Target::Script { path }) => path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string()),
-            Some(Target::App { desktop_id }) => gio::DesktopAppInfo::new(desktop_id)
-                .map(|a| a.display_name().to_string())
-                .unwrap_or_else(|| format!("{desktop_id} (not installed)")),
+        match self.config.mode {
+            Mode::Toggle => match &self.config.script_path {
+                None => "No script chosen".into(),
+                Some(path) => path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+            },
+            Mode::Launch => match &self.config.app_id {
+                None => "No application chosen".into(),
+                Some(id) => gio::DesktopAppInfo::new(id)
+                    .map(|a| a.display_name().to_string())
+                    .unwrap_or_else(|| format!("{id} (not installed)")),
+            },
+        }
+    }
+
+    /// Show only the items that apply to the current mode.
+    fn sync_mode_items(&self) {
+        let m = &self.items;
+        for item in [&m.choose_script, &m.edit, &m.choose_app] {
+            let _ = m.menu.remove(item);
+        }
+        let wanted: &[&MenuItem] = match self.config.mode {
+            Mode::Toggle => &[&m.choose_script, &m.edit],
+            Mode::Launch => &[&m.choose_app],
+        };
+        for (i, item) in wanted.iter().enumerate() {
+            if let Err(e) = m.menu.insert(*item, MODE_ITEMS_POS + i) {
+                warn!("menu insert failed: {e}");
+            }
         }
     }
 
@@ -329,7 +361,7 @@ impl App {
         }
         self.items
             .edit
-            .set_enabled(matches!(self.config.target, Some(Target::Script { .. })));
+            .set_enabled(self.config.script_path.is_some());
     }
 
     fn notify(&self, summary: &str, body: &str) {
@@ -373,18 +405,21 @@ impl App {
         self.refresh_ui();
     }
 
-    fn set_target(&mut self, target: Target) {
-        self.config.target = Some(target);
+    fn target_changed(&mut self) {
         self.save();
         self.refresh_ui();
         self.notify("Target updated", &self.target_label());
     }
 
     fn set_mode(&mut self, mode: Mode) {
+        let changed = self.config.mode != mode;
         self.config.mode = mode;
         self.save();
         // Re-sync all check items (muda toggles the clicked one by itself).
         self.refresh_ui();
+        if changed {
+            self.sync_mode_items();
+        }
     }
 
     fn set_flash(app: &Shared, visual: Visual, duration: Duration) {
@@ -435,10 +470,15 @@ impl App {
     }
 
     fn build_argv(&self) -> Result<Vec<OsString>, String> {
-        match &self.config.target {
-            None => Err("Nothing to run yet: choose a script or an application.".into()),
-            Some(Target::Script { path }) => runner::script_argv(path),
-            Some(Target::App { desktop_id }) => {
+        match self.config.mode {
+            Mode::Toggle => match &self.config.script_path {
+                None => Err("No script yet: right-click → Choose Script…".into()),
+                Some(path) => runner::script_argv(path),
+            },
+            Mode::Launch => {
+                let Some(desktop_id) = &self.config.app_id else {
+                    return Err("No application yet: right-click → Choose Application…".into());
+                };
                 let info = gio::DesktopAppInfo::new(desktop_id)
                     .ok_or_else(|| format!("{desktop_id} is not installed"))?;
                 let exec = info
@@ -630,7 +670,7 @@ impl App {
     }
 
     fn edit_script(&self) {
-        let Some(Target::Script { path }) = &self.config.target else {
+        let Some(path) = &self.config.script_path else {
             return;
         };
         // Launch through our own detached scope (not GIO's plain fork) so the
