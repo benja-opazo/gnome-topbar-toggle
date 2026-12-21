@@ -80,8 +80,7 @@ Right-click the tray icon:
 
 | Mode | Icon while running | Clicking again | Good for |
 | --- | --- | --- | --- |
-| **Toggle** (default) | Blue as long as *anything* the run started is alive, including apps launched with `&` or `setsid` | Stops all of it (SIGTERM, SIGKILL after 5 s) | Scripts that open an app: a terminal with Claude, a camera viewer, a VPN |
-| **Task** | Blue until the script exits | Stops it | Scripts that do something and finish |
+| **Toggle** (default) | Blue as long as *anything* the run started is alive, including apps launched with `&` or `setsid`; then green/red by exit code | Stops all of it (SIGTERM, SIGKILL after 5 s) | Scripts that finish on their own, and scripts that open an app (a terminal with Claude, a camera viewer, a VPN) |
 | **Launch** | Green flash once started | Starts another one | Opening a new window every time |
 
 Status dot: gray idle, blue running, orange stopping, green success (1.5 s), red failure (2 s, plus a notification with the last lines of output).
@@ -96,7 +95,7 @@ systemd-run --user --scope --unit=bash-toggle-<id>-<t|u><stamp>.scope -- systemd
 
 - The run lives in its own systemd scope, not in the tray's service: restarting or stopping the tray never kills what it launched, and **Stop** reliably ends every process of the run.
 - stdout/stderr go to the journal, so chatty programs (ffplay, ghostty) never block on a full pipe.
-- Only Toggle scopes (`t`) are re-attached after a tray restart; Task/Launch leftovers (`u`) are left alone.
+- Only Toggle scopes (`t`) are re-attached after a tray restart; Launch runs (`u`) are left alone.
 - The working directory is `$HOME`. Scripts inherit the systemd user manager environment (`systemctl --user show-environment`).
 
 ## systemd user service

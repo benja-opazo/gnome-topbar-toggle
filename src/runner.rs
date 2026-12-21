@@ -123,7 +123,7 @@ impl Names {
     }
 
     /// Toggle units are marked with a `t` so that only they are re-attached
-    /// after a tray restart; Task/Launch leftovers (`u`) are independent apps.
+    /// after a tray restart; Launch runs (`u`) are independent apps.
     pub fn new_unit(&self, toggle: bool) -> String {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -489,7 +489,7 @@ mod tests {
         let unit_b = b.new_unit(true);
         assert!(b.toggle_stamp(&unit_b).is_some());
         assert!(a.toggle_stamp(&unit_b).is_none());
-        // Task/Launch units are never re-attached.
+        // Launch units are never re-attached.
         assert!(b.toggle_stamp(&b.new_unit(false)).is_none());
         // First-release names (no marker) count as Toggle.
         assert!(

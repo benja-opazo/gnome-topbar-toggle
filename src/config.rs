@@ -11,22 +11,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// On (blue) while anything started by the run is alive, including apps the
-    /// script launched. Clicking again stops all of it.
+    /// script launched; green/red when it all ends. Clicking again stops all of it.
+    /// (`task` was a separate mode in an earlier version; it reads as Toggle.)
     #[default]
+    #[serde(alias = "task")]
     Toggle,
-    /// On (blue) while the script itself runs; green/red when it exits.
-    Task,
     /// Start and forget: flashes green once started; clicking again starts another.
     Launch,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Toggle, Mode::Task, Mode::Launch];
+    pub const ALL: [Mode; 2] = [Mode::Toggle, Mode::Launch];
 
     pub fn menu_id(self) -> &'static str {
         match self {
             Mode::Toggle => "mode_toggle",
-            Mode::Task => "mode_task",
             Mode::Launch => "mode_launch",
         }
     }
@@ -34,7 +33,6 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Toggle => "Toggle: on while running, click to stop",
-            Mode::Task => "Task: on until the script finishes",
             Mode::Launch => "Launch: start and forget",
         }
     }
@@ -163,6 +161,13 @@ mod tests {
         assert_eq!(cfg.mode, Mode::Toggle);
         let out = serde_json::to_string(&cfg).unwrap();
         assert!(!out.contains("script_path"));
+    }
+
+    #[test]
+    fn task_mode_reads_as_toggle() {
+        let cfg: PersistentConfig =
+            serde_json::from_str(r#"{"emoji":"🚀","mode":"task"}"#).unwrap();
+        assert_eq!(cfg.mode, Mode::Toggle);
     }
 
     #[test]

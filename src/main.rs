@@ -35,7 +35,6 @@ enum Phase {
         unit: String,
         /// Direct child's pid while it is alive (None once reaped).
         pid: Option<u32>,
-        mode: Mode,
         stopping: bool,
         exit: Option<Outcome>,
     },
@@ -485,7 +484,6 @@ impl App {
                 run,
                 unit,
                 pid: None,
-                mode,
                 stopping: false,
                 exit: None,
             };
@@ -543,7 +541,6 @@ impl App {
                 let failed = outcome != Outcome::Success && !outcome.is_stop();
                 if is_current(&a, run) {
                     let Phase::Running {
-                        mode,
                         stopping,
                         exit,
                         pid,
@@ -552,23 +549,14 @@ impl App {
                     else {
                         return;
                     };
-                    let (mode, stopping) = (*mode, *stopping);
+                    let stopping = *stopping;
                     *exit = Some(outcome);
                     // Reaped: the pid may be reused, never signal it again.
                     *pid = None;
                     if failed && !stopping {
                         a.notify_failure(outcome, &log_tail);
                     }
-                    // Toggle waits for ScopeEmpty; Task is done when the script is.
-                    if mode == Mode::Task {
-                        a.phase = Phase::Idle;
-                        if stopping || outcome.is_stop() {
-                            a.refresh_ui();
-                        } else {
-                            drop(a);
-                            App::flash_outcome(app, outcome);
-                        }
-                    }
+                    // The run ends when its whole scope is empty (ScopeEmpty).
                 } else if failed && a.recent_launch(run) {
                     a.notify_failure(outcome, &log_tail);
                     drop(a);
@@ -602,8 +590,8 @@ impl App {
                 }
             }
             RunEvent::Found { unit } => {
-                // Only Toggle runs are "the" running thing of an instance; leftovers
-                // of Task/Launch runs are independent apps.
+                // Only Toggle runs are "the" running thing of an instance; Launch
+                // runs are independent apps.
                 if !matches!(a.phase, Phase::Idle) || a.config.mode != Mode::Toggle {
                     return;
                 }
@@ -614,7 +602,6 @@ impl App {
                     run,
                     unit: unit.clone(),
                     pid: None,
-                    mode: Mode::Toggle,
                     stopping: false,
                     exit: None,
                 };
