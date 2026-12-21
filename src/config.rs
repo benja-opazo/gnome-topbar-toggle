@@ -32,8 +32,8 @@ impl Mode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Toggle => "Toggle: on while running, click to stop",
-            Mode::Launch => "Launch: start and forget",
+            Mode::Toggle => "Toggle",
+            Mode::Launch => "Launch",
         }
     }
 }
