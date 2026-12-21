@@ -23,11 +23,12 @@ One process per instance id; config in `~/.config/bash-toggle/<id>.json`.
   the state machine. A 50 ms glib timer drains both tray `MenuEvent`s and
   `RunEvent`s from worker threads (std mpsc). Also the `install` subcommand
   (systemd template unit `gnome-topbar-toggle@.service`).
-- `src/runner.rs`: every run is `systemd-run --user --scope --unit=bash-toggle-<sid>-<ms>_<pid>_<n>.scope
+- `src/runner.rs`: every run is `systemd-run --user --scope --unit=bash-toggle-<sid>-<t|u><ms>_<pid>_<n>.scope
   -- systemd-cat --identifier=bash-toggle-<sid> -- <argv>`. Worker thread waits for
   the direct child (`Exited`), then in Toggle mode polls the scope's
   `cgroup.events` until `populated 0` (`ScopeEmpty`). Stop = `systemctl --user stop <scope>`.
-  At startup `find_existing` re-attaches to a live scope of the instance.
+  At startup `find_existing` re-attaches to a live Toggle (`t`) scope of the instance.
+  Ids are `[A-Za-z0-9-]`; sid = id with `-` → `_`.
 - `src/config.rs`: `PersistentConfig { emoji, target: Script{path}|App{desktop_id}, mode, recents }`,
   legacy `script_path` migration, atomic save, corrupt-file backup.
 - `src/icon.rs`: Pango/Cairo rendering of emoji + status dot.
