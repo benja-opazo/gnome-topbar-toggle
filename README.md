@@ -11,11 +11,12 @@ A GNOME system tray toggle button that runs a user-configured bash script and sh
 - libnotify
 - Noto Color Emoji font (for emoji rendering)
 - Bash
+- systemd user session (`systemd-run`, `systemd-cat`)
 
 On Debian/Ubuntu:
 
 ```bash
-sudo apt install libgtk-3-dev libglib2.0-dev libcairo2-dev libnotify-dev fonts-noto-color-emoji
+sudo apt install libgtk-3-dev libglib2.0-dev libcairo2-dev libnotify-dev libpango1.0-dev libayatana-appindicator3-dev fonts-noto-color-emoji
 ```
 
 ## GNOME Shell extension
@@ -55,56 +56,77 @@ sudo cp target/release/gnome-topbar-toggle /usr/local/bin/
 ## Usage
 
 ```bash
-gnome-topbar-toggle <unique-id>
+gnome-topbar-toggle install <id>   # install + start a systemd user service for <id> (recommended)
+gnome-topbar-toggle [run] <id>     # run in the foreground
 ```
 
-The `<unique-id>` namespaces the instance, allowing multiple toggles to run simultaneously with independent configurations. Configuration is persisted to `~/.config/bash-toggle/<id>.json`.
+The `<id>` namespaces the instance, so several toggles can run side by side with independent configurations, persisted to `~/.config/bash-toggle/<id>.json`. (`install` and `run` cannot be used as ids.)
 
-On first launch, right-click the tray icon to:
-- **Add/Change Script** — select the bash script to execute on toggle
-- **Browse All Emojis...** — pick an icon for the tray button
-- **State: Off** — click to run the script
+Right-click the tray icon:
 
-The status dot on the icon reflects the current state:
-- Gray: idle
-- Blue: script is running
-- Green: finished successfully (reverts after 1.5s)
-- Red: script failed (reverts after 2s)
+| Item | What it does |
+| --- | --- |
+| `🧠 claude.sh · <id>` | Shows what this toggle runs |
+| **▶ Run** / **■ Stop** | Runs the target, or stops the current run |
+| **Mode** | How a run is tracked (see below) |
+| **Choose Script…** | Pick a script (executable files with a shebang run directly, anything else through `bash`) |
+| **Choose Application…** | Pick an installed application instead of a script |
+| **Edit Script** | Open the script in the default text editor |
+| **Show Log** | Follow the output of the runs in a terminal (`journalctl --user -t bash-toggle-<id>`) |
+| **Choose Emoji…** | Pick the icon |
+| **Quit** | Close the tray icon. Anything it started keeps running; restarting the tray re-attaches to it |
+
+### Modes
+
+| Mode | Icon while running | Clicking again | Good for |
+| --- | --- | --- | --- |
+| **Toggle** (default) | Blue as long as *anything* the run started is alive, including apps launched with `&` or `setsid` | Stops all of it (SIGTERM, SIGKILL after 5 s) | Scripts that open an app: a terminal with Claude, a camera viewer, a VPN |
+| **Task** | Blue until the script exits | Stops it | Scripts that do something and finish |
+| **Launch** | Green flash once started | Starts another one | Opening a new window every time |
+
+Status dot: gray idle, blue running, orange stopping, green success (1.5 s), red failure (2 s, plus a notification with the last lines of output).
+
+### How runs are executed
+
+Each run is started as
+
+```
+systemd-run --user --scope --unit=bash-toggle-<id>-<n>.scope -- systemd-cat --identifier=bash-toggle-<id> -- <script>
+```
+
+- The run lives in its own systemd scope, not in the tray's service: restarting or stopping the tray never kills what it launched, and **Stop** reliably ends every process of the run.
+- stdout/stderr go to the journal, so chatty programs (ffplay, ghostty) never block on a full pipe.
+- The working directory is `$HOME`. Scripts inherit the systemd user manager environment (`systemctl --user show-environment`).
 
 ## systemd user service
 
-Create `~/.config/systemd/user/topbar-toggle@.service`:
+`gnome-topbar-toggle install <id>` writes `~/.config/systemd/user/gnome-topbar-toggle@.service` (pointing to the current executable), then runs `systemctl --user enable --now gnome-topbar-toggle@<id>.service`:
 
 ```ini
 [Unit]
 Description=GNOME Topbar Toggle (%i)
-After=graphical-session.target
 PartOf=graphical-session.target
+After=graphical-session.target
 
 [Service]
-Type=simple
-ExecStart=/usr/local/bin/gnome-topbar-toggle %i
+ExecStart=/usr/local/bin/gnome-topbar-toggle run %i
 Restart=on-failure
 RestartSec=3
-Environment=DISPLAY=:0
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
 
 [Install]
 WantedBy=graphical-session.target
 ```
 
-Enable and start an instance (replace `my-toggle` with your chosen ID):
+Manage instances with:
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now topbar-toggle@my-toggle.service
+systemctl --user status 'gnome-topbar-toggle@*'
+systemctl --user disable --now gnome-topbar-toggle@<id>.service
 ```
 
-To run multiple instances:
+## Development
 
 ```bash
-systemctl --user enable --now topbar-toggle@vpn.service
-systemctl --user enable --now topbar-toggle@sync.service
+cargo test                          # unit tests
+cargo test -- --include-ignored     # + integration tests against the systemd user manager
 ```
-
-Each instance has its own configuration and tray icon.

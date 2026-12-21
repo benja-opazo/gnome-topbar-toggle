@@ -5,30 +5,43 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-cargo build            # Debug build
-cargo build --release  # Release build
-cargo run -- <id>      # Run with a unique instance ID (e.g. cargo run -- my-toggle)
-cargo fmt              # Format code
-cargo clippy           # Lint
-cargo test             # Run tests (none currently exist)
+cargo build                          # Debug build (workspace: app + emoji-picker)
+cargo build --release
+cargo run -- <id>                    # Run instance <id> in the foreground
+cargo fmt && cargo clippy            # Must stay warning-free
+cargo test                           # Unit tests
+cargo test -- --include-ignored      # + integration tests that call systemd-run/systemctl --user
 ```
 
 ## Architecture
 
-Everything lives in a single file: `src/main.rs` (~700 lines). The app is a GNOME system tray toggle button that executes a user-configured bash script and shows visual state feedback via an emoji icon with a colored status dot.
+A GNOME tray toggle (AppIndicator via `tray-icon`) that runs a script or a
+.desktop application and shows state as a coloured dot on an emoji icon.
+One process per instance id; config in `~/.config/bash-toggle/<id>.json`.
 
-**State machine** (`AppState` enum): `Off` → `TurningOn` (script running) → `On` (success, 1.5s then reverts) or `Error` (failure, 2s then reverts). State is shared across threads via `Arc<Mutex<AppContext>>`.
+- `src/main.rs`: `App` state (single-threaded, `Rc<RefCell<App>>`), menu, and
+  the state machine. A 50 ms glib timer drains both tray `MenuEvent`s and
+  `RunEvent`s from worker threads (std mpsc). Also the `install` subcommand
+  (systemd template unit `gnome-topbar-toggle@.service`).
+- `src/runner.rs`: every run is `systemd-run --user --scope --unit=bash-toggle-<sid>-<ms>_<pid>_<n>.scope
+  -- systemd-cat --identifier=bash-toggle-<sid> -- <argv>`. Worker thread waits for
+  the direct child (`Exited`), then in Toggle mode polls the scope's
+  `cgroup.events` until `populated 0` (`ScopeEmpty`). Stop = `systemctl --user stop <scope>`.
+  At startup `find_existing` re-attaches to a live scope of the instance.
+- `src/config.rs`: `PersistentConfig { emoji, target: Script{path}|App{desktop_id}, mode, recents }`,
+  legacy `script_path` migration, atomic save, corrupt-file backup.
+- `src/icon.rs`: Pango/Cairo rendering of emoji + status dot.
+- `src/dialogs.rs`: non-blocking script and application choosers (never use `dialog.run()`).
+- `emoji-picker/`: workspace crate with the emoji picker window.
 
-**Persistence** (`PersistentConfig`): Serialized to `~/.config/bash-toggle/<id>.json`. Stores the chosen emoji, script path, and recently used emojis. The unique ID passed at launch (required CLI arg) namespaces multiple instances.
-
-**Tray icon**: Rendered using Cairo — draws the emoji and a small colored status circle (gray/blue/green/red), encodes to PNG, passes to `tray-icon` crate.
-
-**Emoji picker**: A GTK window with categorized emoji browsing, smooth animated scrolling (cubic easing), positioned at the mouse cursor, auto-hides on focus loss.
-
-**Script execution**: Runs in a background thread via `Command::new("bash")`, captures stdout/stderr, sends state transitions back to the GTK main loop via a `glib` channel.
-
-**Desktop notifications**: Sent via `notify-rust` on config changes and script events.
+Invariants:
+- Never pipe a run's stdout/stderr into the tray process: undrained pipes freeze
+  long-lived children (ghostty/ffplay) once 64 KiB fill up.
+- Every run has a `RunId`; events and timers for a run that is no longer
+  current must be ignored.
+- Runs must outlive the tray (separate scopes); Quit does not kill them.
 
 ## Runtime requirements
 
-GTK 3.24, GLib, Cairo, libnotify, and Bash must be installed on the system.
+GTK 3.24, GLib, Cairo, Pango, libayatana-appindicator, libnotify, systemd
+(user manager, `systemd-run`, `systemd-cat`), a color emoji font.
