@@ -1,426 +1,700 @@
-use cairo::{Antialias, Context, Format, ImageSurface};
-use dirs;
+mod config;
+mod dialogs;
+mod icon;
+mod runner;
+
+use config::{LoadOutcome, Mode, PersistentConfig, Target};
 use emoji_picker::{EmojiPicker, EmojiPickerConfig};
+use gtk::gio;
 use gtk::prelude::*;
+use icon::Visual;
 use notify_rust::Notification;
-use serde::{Deserialize, Serialize};
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-use std::os::unix::process::CommandExt;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use tracing::{debug, error, info};
-use tray_icon::{
-    TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
-};
+use runner::{Names, Outcome, RunEvent, RunId, RunSpec};
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+use tracing::{debug, error, info, warn};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{TrayIcon, TrayIconBuilder};
 
-#[derive(Serialize, Deserialize, Clone)]
-struct PersistentConfig {
-    emoji: String,
-    script_path: PathBuf,
-    #[serde(default)]
-    recents: Vec<String>,
+const FLASH_OK: Duration = Duration::from_millis(1500);
+const FLASH_ERR: Duration = Duration::from_secs(2);
+
+/// What the instance is doing right now. Every run has a unique id; events
+/// from any run that is no longer current are ignored, so late timers/threads
+/// can never overwrite a newer run.
+enum Phase {
+    Idle,
+    Running {
+        run: RunId,
+        unit: String,
+        pid: Option<u32>,
+        mode: Mode,
+        stopping: bool,
+        exit: Option<Outcome>,
+    },
 }
 
-impl PersistentConfig {
-    fn get_path(id: &str) -> PathBuf {
-        let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("bash-toggle");
-        let _ = fs::create_dir_all(&path);
-        path.push(format!("{}.json", id));
-        path
-    }
-
-    fn load(id: &str) -> Self {
-        let path = Self::get_path(id);
-        if let Ok(data) = fs::read_to_string(path) {
-            if let Ok(config) = serde_json::from_str(&data) {
-                return config;
-            }
-        }
-        Self {
-            emoji: "🚀".to_string(),
-            script_path: PathBuf::from("script.sh"),
-            recents: Vec::new(),
-        }
-    }
-
-    fn save(&self, id: &str) {
-        let path = Self::get_path(id);
-        if let Ok(data) = serde_json::to_string(self) {
-            let _ = fs::write(path, data);
-        }
-    }
+struct MenuItems {
+    info: MenuItem,
+    action: MenuItem,
+    modes: Vec<(Mode, CheckMenuItem)>,
+    edit: MenuItem,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum State {
-    Off,
-    Executing,
-    Finished,
-    Error,
+struct App {
+    id: String,
+    names: Names,
+    config: PersistentConfig,
+    phase: Phase,
+    flash: Option<(Visual, glib::SourceId)>,
+    next_run: RunId,
+    /// Last Launch-mode run, to report a failure that happens right after start.
+    last_launch: Option<RunId>,
+    tray: TrayIcon,
+    items: MenuItems,
+    tx: Sender<RunEvent>,
+    /// Environment variables the tray set for itself that must not leak into runs.
+    env_remove: Vec<String>,
 }
 
-struct AppContext {
-    state: State,
-    emoji: String,
-    script_path: PathBuf,
-    cancel_tx: Option<std::sync::mpsc::Sender<()>>,
-    child_pgid: Option<u32>,
-}
-
-fn send_notif(title: &str, body: &str) {
-    let _ = Notification::new()
-        .summary(title)
-        .body(body)
-        .appname("BashToggle")
-        .show();
-}
-
-fn create_emoji_icon(emoji: &str, state: State) -> tray_icon::Icon {
-    let size = 32;
-    let mut surface =
-        ImageSurface::create(Format::ARgb32, size, size).expect("Source surface failed");
-
-    {
-        let cr = Context::new(&surface).expect("Context failed");
-        cr.set_antialias(Antialias::Best);
-
-        cr.select_font_face(
-            "Noto Color Emoji",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Normal,
-        );
-        cr.set_font_size(22.0);
-        let extents = cr.text_extents(emoji).unwrap();
-        cr.move_to(
-            (size as f64 / 2.0) - (extents.width() / 2.0) - extents.x_bearing() - 2.0,
-            (size as f64 / 2.0) - (extents.height() / 2.0) - extents.y_bearing(),
-        );
-        cr.show_text(emoji).expect("Failed to render emoji");
-
-        let (r, g, b) = match state {
-            State::Off => (0.5, 0.5, 0.5),
-            State::Executing => (0.0, 0.5, 1.0),
-            State::Finished => (0.0, 0.9, 0.0),
-            State::Error => (1.0, 0.0, 0.0),
-        };
-
-        cr.set_source_rgb(r, g, b);
-        cr.arc(26.0, 26.0, 5.0, 0.0, 2.0 * std::f64::consts::PI);
-        cr.fill().expect("Failed to fill circle");
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.set_line_width(1.0);
-        cr.arc(26.0, 26.0, 5.0, 0.0, 2.0 * std::f64::consts::PI);
-        let _ = cr.stroke();
-    }
-
-    let data = surface.data().expect("Failed to get surface data");
-    let mut rgba = Vec::with_capacity(data.len());
-    for chunk in data.chunks_exact(4) {
-        rgba.push(chunk[2]);
-        rgba.push(chunk[1]);
-        rgba.push(chunk[0]);
-        rgba.push(chunk[3]);
-    }
-    tray_icon::Icon::from_rgba(rgba, size as u32, size as u32).expect("Icon creation failed")
-}
+type Shared = Rc<RefCell<App>>;
 
 fn main() {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .init();
 
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: gnome-topbar-toggle <unique-id>");
+    let args: Vec<String> = std::env::args().collect();
+    let id = match args.as_slice() {
+        [_, cmd, id] if cmd == "run" => id.clone(),
+        [_, cmd, id] if cmd == "install" => std::process::exit(install::install(id)),
+        [_, id] if !id.starts_with('-') && id != "run" && id != "install" => id.clone(),
+        _ => {
+            eprintln!(
+                "Usage:\n  gnome-topbar-toggle [run] <id>     start the tray toggle <id>\n  \
+                 gnome-topbar-toggle install <id>   install and start a systemd user service for <id>"
+            );
+            std::process::exit(2);
+        }
+    };
+    info!("Starting gnome-topbar-toggle with ID: {id}");
+
+    // The tray (and the emoji picker positioned at the pointer) needs X11, but
+    // launched apps must get the session's real backend.
+    let mut env_remove = Vec::new();
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        // SAFETY: single-threaded at this point, before GTK starts.
+        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+        env_remove.push("GDK_BACKEND".to_string());
+    }
+
+    if let Err(e) = gtk::init() {
+        error!("Failed to initialize GTK: {e}");
         std::process::exit(1);
     }
-    let app_id = args[1].clone();
-    info!("Starting BashToggle with ID: {}", app_id);
 
-    gtk::init().expect("Failed to initialize GTK");
-
-    let config = PersistentConfig::load(&app_id);
-
-    let app_state = Arc::new(Mutex::new(AppContext {
-        state: State::Off,
-        emoji: config.emoji.clone(),
-        script_path: config.script_path.clone(),
-        cancel_tx: None,
-        child_pgid: None,
-    }));
-
+    let (config, outcome) = PersistentConfig::load(&id);
+    let (tx, rx) = mpsc::channel();
+    let items = build_menu_items();
     let menu = Menu::new();
-    let toggle_item = MenuItem::with_id("toggle", "State: Off", true, None);
-    let add_script_item = MenuItem::with_id("add_script", "Add/Change Script", true, None);
-    let emoji_picker_item = MenuItem::with_id("select_emoji", "Browse All Emojis...", true, None);
-
-    menu.append_items(&[
-        &toggle_item,
-        &add_script_item,
+    let mode_menu = Submenu::new("Mode", true);
+    for (_, item) in &items.modes {
+        let _ = mode_menu.append(item);
+    }
+    let built = menu.append_items(&[
+        &items.info,
+        &items.action,
         &PredefinedMenuItem::separator(),
-        &emoji_picker_item,
+        &mode_menu,
+        &MenuItem::with_id("choose_script", "Choose Script…", true, None),
+        &MenuItem::with_id("choose_app", "Choose Application…", true, None),
+        &items.edit,
+        &MenuItem::with_id("show_log", "Show Log", true, None),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("select_emoji", "Choose Emoji…", true, None),
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id("quit", "Quit", true, None),
-    ])
-    .unwrap();
+    ]);
+    if let Err(e) = built {
+        error!("Failed to build menu: {e}");
+        std::process::exit(1);
+    }
 
-    let tray_icon = Arc::new(Mutex::new(
-        TrayIconBuilder::new()
-            .with_temp_dir_path(std::env::temp_dir().join(format!("tray-icon-{}", app_id)))
-            .with_menu(Box::new(menu))
-            .with_icon(create_emoji_icon(&config.emoji, State::Off))
-            .build()
-            .unwrap(),
-    ));
+    let mut builder = TrayIconBuilder::new()
+        .with_id(&id)
+        .with_temp_dir_path(std::env::temp_dir().join(format!("tray-icon-{id}")))
+        .with_menu(Box::new(menu));
+    if let Some(icon) = icon::render(&config.emoji, Visual::Idle) {
+        builder = builder.with_icon(icon);
+    }
+    let tray = match builder.build() {
+        Ok(t) => t,
+        Err(e) => {
+            error!("Failed to create tray icon: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    let app_state_cb = Arc::clone(&app_state);
-    let tray_cb = Arc::clone(&tray_icon);
-    let app_id_cb = app_id.clone();
+    let app: Shared = Rc::new(RefCell::new(App {
+        names: Names::new(&id),
+        id,
+        config,
+        phase: Phase::Idle,
+        flash: None,
+        next_run: 1,
+        last_launch: None,
+        tray,
+        items,
+        tx: tx.clone(),
+        env_remove,
+    }));
+    app.borrow().refresh_ui();
 
-    let emoji_picker = EmojiPicker::new(EmojiPickerConfig::default(), move |emoji| {
-        let mut app = app_state_cb.lock().unwrap();
-        app.emoji = emoji.clone();
+    match outcome {
+        LoadOutcome::Loaded => {}
+        LoadOutcome::Missing => app.borrow().notify(
+            "New toggle",
+            "Right-click the icon → Choose Script… or Choose Application…",
+        ),
+        LoadOutcome::Corrupt { backup, error } => {
+            let where_ = backup
+                .map(|b| format!("A copy was kept at {}.", b.display()))
+                .unwrap_or_default();
+            warn!("config unreadable: {error}");
+            app.borrow().notify(
+                "Configuration could not be read",
+                &format!("Using defaults. {error}. {where_}"),
+            );
+        }
+    }
 
-        let mut cfg = PersistentConfig::load(&app_id_cb);
-        cfg.emoji = emoji.clone();
-        cfg.recents.retain(|x| x != &emoji);
-        cfg.recents.insert(0, emoji.clone());
-        cfg.recents.truncate(9);
-        cfg.save(&app_id_cb);
+    // Re-attach to a run that survived a tray restart.
+    runner::find_existing(app.borrow().names.clone(), tx);
 
-        let _ = tray_cb
-            .lock()
-            .unwrap()
-            .set_icon(Some(create_emoji_icon(&app.emoji, app.state)));
+    let picker = {
+        let app = Rc::clone(&app);
+        EmojiPicker::new(EmojiPickerConfig::default(), move |emoji| {
+            app.borrow_mut().set_emoji(emoji);
+        })
+    };
+
+    install_event_loop(app, picker, rx);
+    gtk::main();
+}
+
+fn build_menu_items() -> MenuItems {
+    MenuItems {
+        info: MenuItem::with_id("info", "", false, None),
+        action: MenuItem::with_id("action", "▶ Run", true, None),
+        modes: Mode::ALL
+            .iter()
+            .map(|&m| {
+                (
+                    m,
+                    CheckMenuItem::with_id(m.menu_id(), m.label(), true, false, None),
+                )
+            })
+            .collect(),
+        edit: MenuItem::with_id("edit_script", "Edit Script", true, None),
+    }
+}
+
+/// One timer drains both tray menu events and worker events on the main loop.
+fn install_event_loop(app: Shared, picker: EmojiPicker, rx: Receiver<RunEvent>) {
+    let menu_rx = MenuEvent::receiver();
+    glib::timeout_add_local(Duration::from_millis(50), move || {
+        while let Ok(event) = menu_rx.try_recv() {
+            debug!("menu: {:?}", event.id);
+            handle_menu(&app, &picker, event.id.as_ref());
+        }
+        while let Ok(event) = rx.try_recv() {
+            debug!("run event: {event:?}");
+            App::on_run_event(&app, event);
+        }
+        glib::ControlFlow::Continue
     });
+}
 
-    let (tx, rx) = glib::MainContext::channel::<State>(glib::Priority::default());
-    let menu_channel = MenuEvent::receiver();
-
-    let app_state_rx = Arc::clone(&app_state);
-    let tray_rx = Arc::clone(&tray_icon);
-    let toggle_item_rx = toggle_item.clone();
-
-    rx.attach(None, move |next_state| {
-        debug!("State update received: {:?}", next_state);
-        let mut app = app_state_rx.lock().unwrap();
-        app.state = next_state;
-
-        toggle_item_rx.set_text(format!("State: {:?}", next_state));
-        let _ = tray_rx
-            .lock()
-            .unwrap()
-            .set_icon(Some(create_emoji_icon(&app.emoji, next_state)));
-
-        if next_state == State::Error {
-            error!("Execution failed. Reverting icon in 2s...");
-            let app_err = Arc::clone(&app_state_rx);
-            let tray_err = Arc::clone(&tray_rx);
-            let toggle_err = toggle_item_rx.clone();
-            glib::timeout_add_local(std::time::Duration::from_secs(2), move || {
-                if let Ok(mut a) = app_err.lock() {
-                    a.state = State::Off;
-                    toggle_err.set_text("State: Off");
-                    let _ = tray_err
-                        .lock()
-                        .unwrap()
-                        .set_icon(Some(create_emoji_icon(&a.emoji, State::Off)));
-                }
-                glib::ControlFlow::Break
+fn handle_menu(app: &Shared, picker: &EmojiPicker, id: &str) {
+    match id {
+        "action" => App::on_action(app),
+        "choose_script" => {
+            let current = match &app.borrow().config.target {
+                Some(Target::Script { path }) => Some(path.clone()),
+                _ => None,
+            };
+            let app = Rc::clone(app);
+            dialogs::choose_script(current.as_deref(), move |path| {
+                app.borrow_mut().set_target(Target::Script { path });
             });
         }
-        glib::ControlFlow::Continue
-    });
-
-    glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-        if let Ok(event) = menu_channel.try_recv() {
-            debug!("Menu interaction: {:?}", event.id);
-            if event.id == "quit" {
-                if let Some(pgid) = app_state.lock().unwrap().child_pgid {
-                    info!("Killing process group {} before exit", pgid);
-                    unsafe {
-                        libc::kill(-(pgid as libc::pid_t), libc::SIGTERM);
-                    }
-                }
-                info!("Exiting application");
-                gtk::main_quit();
-            } else if event.id == "add_script" {
-                info!("Opening file chooser...");
-
-                let file_chooser = gtk::FileChooserDialog::new(
-                    Some("Select Bash Script"),
-                    None::<&gtk::Window>,
-                    gtk::FileChooserAction::Open,
-                );
-                file_chooser.add_button("_Cancel", gtk::ResponseType::Cancel);
-                file_chooser.add_button("_Open", gtk::ResponseType::Accept);
-
-                let app_state_file = Arc::clone(&app_state);
-                let response = file_chooser.run();
-
-                if response == gtk::ResponseType::Accept {
-                    if let Some(path) = file_chooser.filename() {
-                        let mut app = app_state_file.lock().unwrap();
-                        app.script_path = path.clone();
-
-                        let current_cfg = PersistentConfig::load(&app_id);
-                        PersistentConfig {
-                            emoji: app.emoji.clone(),
-                            script_path: path,
-                            recents: current_cfg.recents,
-                        }
-                        .save(&app_id);
-
-                        send_notif("Script Updated", "Configuration saved.");
-                    }
-                } else {
-                    debug!("File selection cancelled.");
-                }
-
-                file_chooser.close();
-            } else if event.id == "select_emoji" {
-                if emoji_picker.is_visible() {
-                    emoji_picker.hide();
-                    return glib::ControlFlow::Continue;
-                }
-
-                let config = PersistentConfig::load(&app_id);
-                emoji_picker.refresh_recents(&config.recents);
-
-                let display =
-                    gtk::gdk::Display::default().expect("Could not get default display");
-                let seat = display.default_seat().expect("Could not get default seat");
-                let device = seat.pointer().expect("Could not get pointer device");
-                let (_, x, y) = device.position();
-
-                emoji_picker.show_at(x, y);
-            } else if event.id == "toggle" {
-                let mut app = app_state.lock().unwrap();
-                if app.state == State::Off || app.state == State::Error {
-                    info!("Executing: {:?}", app.script_path);
-                    app.state = State::Executing;
-
-                    let _ = tray_icon
-                        .lock()
-                        .unwrap()
-                        .set_icon(Some(create_emoji_icon(&app.emoji, State::Executing)));
-                    toggle_item.set_text("State: Executing...");
-
-                    let tx_clone = tx.clone();
-                    let script_to_run = app.script_path.clone();
-                    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-                    app.cancel_tx = Some(cancel_tx);
-                    drop(app);
-
-                    let app_state_thread = Arc::clone(&app_state);
-
-                    std::thread::spawn(move || {
-                        use std::io::Read;
-
-                        let child = Command::new("bash")
-                            .arg(script_to_run)
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::piped())
-                            .process_group(0)
-                            .spawn();
-
-                        let mut child = match child {
-                            Err(e) => {
-                                error!("Failed to launch bash process: {}", e);
-                                let _ = tx_clone.send(State::Error);
-                                return;
-                            }
-                            Ok(c) => c,
-                        };
-
-                        app_state_thread.lock().unwrap().child_pgid = Some(child.id());
-                        info!("Script started");
-
-                        loop {
-                            if cancel_rx.try_recv().is_ok() {
-                                info!("Script cancelled, killing process group");
-                                unsafe {
-                                    libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
-                                }
-                                let _ = child.wait();
-                                app_state_thread.lock().unwrap().child_pgid = None;
-                                return;
-                            }
-                            match child.try_wait() {
-                                Ok(Some(status)) => {
-                                    app_state_thread.lock().unwrap().child_pgid = None;
-                                    let final_state = if status.success() {
-                                        let mut stdout = String::new();
-                                        if let Some(mut out) = child.stdout.take() {
-                                            let _ = out.read_to_string(&mut stdout);
-                                        }
-                                        info!("Script completed successfully.");
-                                        debug!("Stdout: {}", stdout.trim());
-                                        let _ = tx_clone.send(State::Finished);
-                                        std::thread::sleep(std::time::Duration::from_secs_f32(1.5));
-                                        State::Off
-                                    } else {
-                                        let exit_code = status
-                                            .code()
-                                            .map(|c| c.to_string())
-                                            .unwrap_or_else(|| "Signaled".into());
-                                        let mut stderr = String::new();
-                                        if let Some(mut err) = child.stderr.take() {
-                                            let _ = err.read_to_string(&mut stderr);
-                                        }
-                                        error!("Script failed! Exit Code: {}", exit_code);
-                                        if !stderr.is_empty() {
-                                            error!("Stderr: {}", stderr.trim());
-                                        }
-                                        let body = if stderr.trim().is_empty() {
-                                            format!("Exit code: {}", exit_code)
-                                        } else {
-                                            format!("Exit code: {}\n{}", exit_code, stderr.trim())
-                                        };
-                                        send_notif("Script Failed", &body);
-                                        State::Error
-                                    };
-                                    let _ = tx_clone.send(final_state);
-                                    return;
-                                }
-                                Ok(None) => {
-                                    std::thread::sleep(std::time::Duration::from_millis(50));
-                                }
-                                Err(e) => {
-                                    error!("Failed to wait for process: {}", e);
-                                    app_state_thread.lock().unwrap().child_pgid = None;
-                                    let _ = tx_clone.send(State::Error);
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                } else if app.state == State::Executing {
-                    info!("Cancelling script execution");
-                    if let Some(tx) = app.cancel_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    app.state = State::Off;
-                    toggle_item.set_text("State: Off");
-                    let _ = tray_icon
-                        .lock()
-                        .unwrap()
-                        .set_icon(Some(create_emoji_icon(&app.emoji, State::Off)));
-                } else {
-                    info!("Manual reset to Off");
-                    app.state = State::Off;
-                    toggle_item.set_text("State: Off");
-                    let _ = tray_icon
-                        .lock()
-                        .unwrap()
-                        .set_icon(Some(create_emoji_icon(&app.emoji, State::Off)));
-                }
+        "choose_app" => {
+            let app = Rc::clone(app);
+            dialogs::choose_app(move |desktop_id| {
+                app.borrow_mut().set_target(Target::App { desktop_id });
+            });
+        }
+        "edit_script" => app.borrow().edit_script(),
+        "show_log" => app.borrow().show_log(),
+        "select_emoji" => {
+            if picker.is_visible() {
+                picker.hide();
+                return;
+            }
+            picker.refresh_recents(&app.borrow().config.recents);
+            let (x, y) = pointer_position().unwrap_or((200, 200));
+            picker.show_at(x, y);
+        }
+        "quit" => {
+            // Runs live in their own systemd scopes and keep running; a restarted
+            // tray re-attaches to them.
+            info!("Exiting");
+            gtk::main_quit();
+        }
+        other => {
+            if let Some(&mode) = Mode::ALL.iter().find(|m| m.menu_id() == other) {
+                app.borrow_mut().set_mode(mode);
             }
         }
-        glib::ControlFlow::Continue
-    });
+    }
+}
 
-    gtk::main();
+fn pointer_position() -> Option<(i32, i32)> {
+    let display = gtk::gdk::Display::default()?;
+    let pointer = display.default_seat()?.pointer()?;
+    let (_, x, y) = pointer.position();
+    Some((x, y))
+}
+
+impl App {
+    fn visual(&self) -> Visual {
+        match &self.phase {
+            Phase::Running { stopping: true, .. } => Visual::Stopping,
+            Phase::Running { .. } => Visual::Running,
+            Phase::Idle => self.flash.as_ref().map_or(Visual::Idle, |(v, _)| *v),
+        }
+    }
+
+    fn target_label(&self) -> String {
+        match &self.config.target {
+            None => "No script or app chosen".into(),
+            Some(Target::Script { path }) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            Some(Target::App { desktop_id }) => gio::DesktopAppInfo::new(desktop_id)
+                .map(|a| a.display_name().to_string())
+                .unwrap_or_else(|| format!("{desktop_id} (not installed)")),
+        }
+    }
+
+    fn refresh_ui(&self) {
+        if let Some(icon) = icon::render(&self.config.emoji, self.visual()) {
+            let _ = self.tray.set_icon(Some(icon));
+        }
+        let (text, enabled) = match &self.phase {
+            Phase::Running { stopping: true, .. } => ("Stopping…", false),
+            Phase::Running { .. } => ("■ Stop", true),
+            Phase::Idle => ("▶ Run", true),
+        };
+        self.items.action.set_text(text);
+        self.items.action.set_enabled(enabled);
+        self.items.info.set_text(format!(
+            "{} {} · {}",
+            self.config.emoji,
+            self.target_label(),
+            self.id
+        ));
+        for (mode, item) in &self.items.modes {
+            item.set_checked(*mode == self.config.mode);
+        }
+        self.items
+            .edit
+            .set_enabled(matches!(self.config.target, Some(Target::Script { .. })));
+    }
+
+    fn notify(&self, summary: &str, body: &str) {
+        let appname = format!("Topbar Toggle ({})", self.id);
+        let summary = format!("{} {summary}", self.config.emoji);
+        let body = body.to_string();
+        // D-Bus round trip off the main loop.
+        std::thread::spawn(move || {
+            if let Err(e) = Notification::new()
+                .appname(&appname)
+                .summary(&summary)
+                .body(&body)
+                .show()
+            {
+                warn!("notification failed: {e}");
+            }
+        });
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.config.save(&self.id) {
+            error!("could not save config: {e}");
+            self.notify("Could not save configuration", &e.to_string());
+        }
+    }
+
+    fn set_emoji(&mut self, emoji: String) {
+        self.config.recents.retain(|e| e != &emoji);
+        self.config.recents.insert(0, emoji.clone());
+        self.config.recents.truncate(9);
+        self.config.emoji = emoji;
+        self.save();
+        self.refresh_ui();
+    }
+
+    fn set_target(&mut self, target: Target) {
+        self.config.target = Some(target);
+        self.save();
+        self.refresh_ui();
+        self.notify("Target updated", &self.target_label());
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.config.mode = mode;
+        self.save();
+        // Re-sync all check items (muda toggles the clicked one by itself).
+        self.refresh_ui();
+    }
+
+    fn set_flash(app: &Shared, visual: Visual, duration: Duration) {
+        let mut a = app.borrow_mut();
+        if let Some((_, old)) = a.flash.take() {
+            old.remove();
+        }
+        let weak = Rc::downgrade(app);
+        let source = glib::timeout_add_local_once(duration, move || {
+            if let Some(app) = weak.upgrade() {
+                let mut a = app.borrow_mut();
+                a.flash = None;
+                a.refresh_ui();
+            }
+        });
+        a.flash = Some((visual, source));
+        a.refresh_ui();
+    }
+
+    fn clear_flash(&mut self) {
+        if let Some((_, source)) = self.flash.take() {
+            source.remove();
+        }
+    }
+
+    fn on_action(app: &Shared) {
+        let (unit, pid) = {
+            let mut a = app.borrow_mut();
+            match &mut a.phase {
+                Phase::Running { stopping: true, .. } => return,
+                Phase::Running {
+                    unit,
+                    pid,
+                    stopping,
+                    ..
+                } => {
+                    *stopping = true;
+                    let r = (unit.clone(), *pid);
+                    a.refresh_ui();
+                    r
+                }
+                Phase::Idle => {
+                    drop(a);
+                    App::start(app);
+                    return;
+                }
+            }
+        };
+        runner::stop(unit, pid);
+    }
+
+    fn build_argv(&self) -> Result<Vec<OsString>, String> {
+        match &self.config.target {
+            None => Err("Nothing to run yet: choose a script or an application.".into()),
+            Some(Target::Script { path }) => runner::script_argv(path),
+            Some(Target::App { desktop_id }) => {
+                let info = gio::DesktopAppInfo::new(desktop_id)
+                    .ok_or_else(|| format!("{desktop_id} is not installed"))?;
+                let exec = info
+                    .commandline()
+                    .ok_or_else(|| format!("{desktop_id} has no Exec line"))?;
+                runner::exec_argv(exec.as_os_str())
+            }
+        }
+    }
+
+    fn start(app: &Shared) {
+        let mut a = app.borrow_mut();
+        a.clear_flash();
+        let argv = match a.build_argv() {
+            Ok(argv) => argv,
+            Err(msg) => {
+                a.notify("Cannot run", &msg);
+                drop(a);
+                App::set_flash(app, Visual::Error, FLASH_ERR);
+                return;
+            }
+        };
+        let run = a.next_run;
+        a.next_run += 1;
+        let unit = a.names.new_unit();
+        let mode = a.config.mode;
+        info!(run, %unit, ?mode, ?argv, "starting");
+        runner::start(
+            RunSpec {
+                run,
+                unit: unit.clone(),
+                log_tag: a.names.log_tag(),
+                argv,
+                track_scope: mode == Mode::Toggle,
+                env_remove: a.env_remove.clone(),
+            },
+            a.tx.clone(),
+        );
+        if mode == Mode::Launch {
+            a.last_launch = Some(run);
+        } else {
+            a.phase = Phase::Running {
+                run,
+                unit,
+                pid: None,
+                mode,
+                stopping: false,
+                exit: None,
+            };
+        }
+        a.refresh_ui();
+    }
+
+    fn current_run(&self) -> Option<RunId> {
+        match self.phase {
+            Phase::Running { run, .. } => Some(run),
+            Phase::Idle => None,
+        }
+    }
+
+    fn on_run_event(app: &Shared, event: RunEvent) {
+        let mut a = app.borrow_mut();
+        let is_current = |a: &App, r: RunId| a.current_run() == Some(r);
+        match event {
+            RunEvent::Started { run, pid } => {
+                if let Phase::Running {
+                    run: cur, pid: p, ..
+                } = &mut a.phase
+                    && *cur == run
+                {
+                    *p = Some(pid);
+                }
+                if a.last_launch == Some(run) {
+                    drop(a);
+                    App::set_flash(app, Visual::Ok, FLASH_OK);
+                }
+            }
+            RunEvent::SpawnFailed { run, error } => {
+                if is_current(&a, run) || a.last_launch == Some(run) {
+                    a.notify("Could not start", &error);
+                    a.phase = Phase::Idle;
+                    drop(a);
+                    App::set_flash(app, Visual::Error, FLASH_ERR);
+                }
+            }
+            RunEvent::Exited {
+                run,
+                outcome,
+                log_tail,
+            } => {
+                let failed = outcome != Outcome::Success;
+                if is_current(&a, run) {
+                    let Phase::Running {
+                        mode,
+                        stopping,
+                        exit,
+                        ..
+                    } = &mut a.phase
+                    else {
+                        return;
+                    };
+                    let (mode, stopping) = (*mode, *stopping);
+                    *exit = Some(outcome);
+                    if failed && !stopping {
+                        a.notify_failure(outcome, &log_tail);
+                    }
+                    // Toggle waits for ScopeEmpty; Task is done when the script is.
+                    if mode == Mode::Task {
+                        a.phase = Phase::Idle;
+                        if stopping {
+                            a.refresh_ui();
+                        } else {
+                            drop(a);
+                            App::flash_outcome(app, outcome);
+                        }
+                    }
+                } else if a.last_launch == Some(run) && failed {
+                    a.notify_failure(outcome, &log_tail);
+                    drop(a);
+                    App::set_flash(app, Visual::Error, FLASH_ERR);
+                }
+            }
+            RunEvent::ScopeEmpty { run } => {
+                if !is_current(&a, run) {
+                    return;
+                }
+                let Phase::Running { stopping, exit, .. } = a.phase else {
+                    return;
+                };
+                a.phase = Phase::Idle;
+                if stopping {
+                    a.refresh_ui();
+                } else {
+                    drop(a);
+                    App::flash_outcome(app, exit.unwrap_or(Outcome::Success));
+                }
+            }
+            RunEvent::Found { unit } => {
+                // Only Toggle runs are "the" running thing of an instance; leftovers
+                // of Task/Launch runs are independent apps.
+                if !matches!(a.phase, Phase::Idle) || a.config.mode != Mode::Toggle {
+                    return;
+                }
+                info!(%unit, "re-attaching to running scope");
+                let run = a.next_run;
+                a.next_run += 1;
+                a.phase = Phase::Running {
+                    run,
+                    unit: unit.clone(),
+                    pid: None,
+                    mode: Mode::Toggle,
+                    stopping: false,
+                    exit: None,
+                };
+                runner::watch(run, unit, a.tx.clone());
+                a.refresh_ui();
+            }
+        }
+    }
+
+    fn flash_outcome(app: &Shared, outcome: Outcome) {
+        if outcome == Outcome::Success {
+            App::set_flash(app, Visual::Ok, FLASH_OK);
+        } else {
+            App::set_flash(app, Visual::Error, FLASH_ERR);
+        }
+    }
+
+    fn notify_failure(&self, outcome: Outcome, log_tail: &str) {
+        error!("{} failed: {}", self.target_label(), outcome.describe());
+        let mut body = format!("{}: {}", self.target_label(), outcome.describe());
+        if !log_tail.is_empty() {
+            body.push('\n');
+            body.push_str(log_tail);
+        }
+        self.notify("Run failed", &body);
+    }
+
+    fn edit_script(&self) {
+        let Some(Target::Script { path }) = &self.config.target else {
+            return;
+        };
+        let file = gio::File::for_path(path);
+        let launched = gio::AppInfo::default_for_type("text/plain", false)
+            .map(|editor| editor.launch(&[file], None::<&gio::AppLaunchContext>));
+        match launched {
+            Some(Ok(())) => {}
+            Some(Err(e)) => self.notify("Could not open editor", &e.to_string()),
+            None => runner::spawn_detached(vec!["xdg-open".into(), path.into()]),
+        }
+    }
+
+    fn show_log(&self) {
+        let tag = self.names.log_tag();
+        let argv: Vec<OsString> = [
+            "x-terminal-emulator",
+            "-e",
+            "journalctl",
+            "--user",
+            "--identifier",
+            &tag,
+            "--lines=200",
+            "--follow",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        runner::spawn_detached(argv);
+    }
+}
+
+mod install {
+    //! `gnome-topbar-toggle install <id>`: one shared systemd template unit,
+    //! enabled once per instance id.
+
+    use std::fs;
+    use std::process::Command;
+
+    const UNIT: &str = "gnome-topbar-toggle@.service";
+
+    pub fn install(id: &str) -> i32 {
+        match run(id) {
+            Ok(()) => {
+                println!(
+                    "Instance '{id}' enabled: systemctl --user status gnome-topbar-toggle@{id}"
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("install failed: {e}");
+                1
+            }
+        }
+    }
+
+    fn run(id: &str) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = exe.to_str().ok_or("executable path is not UTF-8")?;
+        if exe.contains(char::is_whitespace) {
+            return Err(format!("executable path contains spaces: {exe}"));
+        }
+        let dir = dirs::config_dir()
+            .ok_or("no config dir")?
+            .join("systemd/user");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let unit = format!(
+            "[Unit]\n\
+             Description=GNOME Topbar Toggle (%i)\n\
+             PartOf=graphical-session.target\n\
+             After=graphical-session.target\n\
+             \n\
+             [Service]\n\
+             ExecStart={exe} run %i\n\
+             Restart=on-failure\n\
+             RestartSec=3\n\
+             \n\
+             [Install]\n\
+             WantedBy=graphical-session.target\n"
+        );
+        fs::write(dir.join(UNIT), unit).map_err(|e| e.to_string())?;
+        systemctl(&["daemon-reload"])?;
+        systemctl(&[
+            "enable",
+            "--now",
+            &format!("gnome-topbar-toggle@{id}.service"),
+        ])
+    }
+
+    fn systemctl(args: &[&str]) -> Result<(), String> {
+        let status = Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("systemctl --user {} failed", args.join(" ")))
+        }
+    }
 }
