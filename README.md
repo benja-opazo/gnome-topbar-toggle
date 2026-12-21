@@ -60,7 +60,7 @@ gnome-topbar-toggle install <id>   # install + start a systemd user service for 
 gnome-topbar-toggle [run] <id>     # run in the foreground
 ```
 
-The `<id>` namespaces the instance, so several toggles can run side by side with independent configurations, persisted to `~/.config/bash-toggle/<id>.json`. (`install` and `run` cannot be used as ids.)
+The `<id>` namespaces the instance, so several toggles can run side by side with independent configurations, persisted to `~/.config/bash-toggle/<id>.json`. Ids use letters, digits and `-` (max 64; `install` and `run` are reserved).
 
 Right-click the tray icon:
 
@@ -72,7 +72,7 @@ Right-click the tray icon:
 | **Choose Script…** | Pick a script (executable files with a shebang run directly, anything else through `bash`) |
 | **Choose Application…** | Pick an installed application instead of a script |
 | **Edit Script** | Open the script in the default text editor |
-| **Show Log** | Follow the output of the runs in a terminal (`journalctl --user -t bash-toggle-<id>`) |
+| **Show Log** | Follow the output of the runs in a terminal (`journalctl --user -t bash-toggle-<id>`, with `-` in the id written as `_`) |
 | **Choose Emoji…** | Pick the icon |
 | **Quit** | Close the tray icon. Anything it started keeps running; restarting the tray re-attaches to it |
 
@@ -91,16 +91,17 @@ Status dot: gray idle, blue running, orange stopping, green success (1.5 s), red
 Each run is started as
 
 ```
-systemd-run --user --scope --unit=bash-toggle-<id>-<n>.scope -- systemd-cat --identifier=bash-toggle-<id> -- <script>
+systemd-run --user --scope --unit=bash-toggle-<id>-<t|u><stamp>.scope -- systemd-cat --identifier=bash-toggle-<id> -- <script>
 ```
 
 - The run lives in its own systemd scope, not in the tray's service: restarting or stopping the tray never kills what it launched, and **Stop** reliably ends every process of the run.
 - stdout/stderr go to the journal, so chatty programs (ffplay, ghostty) never block on a full pipe.
+- Only Toggle scopes (`t`) are re-attached after a tray restart; Task/Launch leftovers (`u`) are left alone.
 - The working directory is `$HOME`. Scripts inherit the systemd user manager environment (`systemctl --user show-environment`).
 
 ## systemd user service
 
-`gnome-topbar-toggle install <id>` writes `~/.config/systemd/user/gnome-topbar-toggle@.service` (pointing to the current executable), then runs `systemctl --user enable --now gnome-topbar-toggle@<id>.service`:
+`gnome-topbar-toggle install <id>` writes `~/.config/systemd/user/gnome-topbar-toggle@.service` (pointing to the current executable), disables an old hand-written `gnome-topbar-toggle-<id>.service` if there is one, then enables and (re)starts `gnome-topbar-toggle@<id>.service`:
 
 ```ini
 [Unit]

@@ -42,6 +42,12 @@ impl Outcome {
         }
     }
 
+    /// SIGTERM/SIGKILL: the run was stopped (by the tray, the user, or the
+    /// session), which is not an error worth reporting.
+    pub fn is_stop(self) -> bool {
+        matches!(self, Outcome::Signaled(libc::SIGTERM | libc::SIGKILL))
+    }
+
     pub fn describe(self) -> String {
         match self {
             Outcome::Success => "exit code 0".into(),
@@ -71,10 +77,25 @@ pub enum RunEvent {
     ScopeEmpty {
         run: RunId,
     },
-    /// A scope from a previous tray process is still alive (found at startup).
+    /// A Toggle scope from a previous tray process is still alive (found at startup).
     Found {
         unit: String,
     },
+    /// `systemctl stop` failed and nothing was killed; the run is still alive.
+    StopFailed {
+        run: RunId,
+        error: String,
+    },
+}
+
+/// Instance ids are restricted to `[A-Za-z0-9-]` (1–64 chars), so the mapping
+/// to unit names, journal tags and systemd instance names is injective and
+/// needs no escaping.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Identifiers derived from the instance id, safe for unit names and journal tags.
@@ -84,18 +105,12 @@ pub struct Names {
 }
 
 impl Names {
+    /// `id` must satisfy [`valid_id`]; '-' becomes '_' so the sid never
+    /// contains the separator used in unit names.
     pub fn new(id: &str) -> Self {
-        let sid = id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        Self { sid }
+        Self {
+            sid: id.replace('-', "_"),
+        }
     }
 
     /// Journal identifier (SYSLOG_IDENTIFIER) of everything the runs print.
@@ -107,24 +122,34 @@ impl Names {
         format!("bash-toggle-{}-", self.sid)
     }
 
-    pub fn new_unit(&self) -> String {
+    /// Toggle units are marked with a `t` so that only they are re-attached
+    /// after a tray restart; Task/Launch leftovers (`u`) are independent apps.
+    pub fn new_unit(&self, toggle: bool) -> String {
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         // pid + counter keep names unique even within the same millisecond.
         let n = UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let kind = if toggle { 't' } else { 'u' };
         format!(
-            "{}{ms}_{}_{n}.scope",
+            "{}{kind}{ms}_{}_{n}.scope",
             self.unit_prefix(),
             std::process::id()
         )
     }
 
-    fn owns_unit(&self, unit: &str) -> bool {
-        unit.strip_prefix(&self.unit_prefix())
-            .and_then(|rest| rest.strip_suffix(".scope"))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+    /// The stamp part of one of this instance's Toggle units, if it is one.
+    /// Unmarked names (`<ms>_<pid>_<n>`) are from the first release, which only
+    /// had Toggle behaviour.
+    fn toggle_stamp<'a>(&self, unit: &'a str) -> Option<&'a str> {
+        let rest = unit
+            .strip_prefix(&self.unit_prefix())?
+            .strip_suffix(".scope")?;
+        let stamp = rest.strip_prefix('t').unwrap_or(rest);
+        let ok = stamp.starts_with(|c: char| c.is_ascii_digit())
+            && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+        ok.then_some(stamp)
     }
 }
 
@@ -155,9 +180,11 @@ pub fn start(spec: RunSpec, tx: Sender<RunEvent>) {
             .arg("--")
             .args(&spec.argv)
             .current_dir(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")))
-            .stdin(Stdio::null());
-        // stdout/stderr stay inherited: only systemd-run's own errors land there
-        // (the tray's journal); the run itself is redirected by systemd-cat.
+            .stdin(Stdio::null())
+            // Only systemd-run/systemd-cat write here (their own errors, before
+            // the final exec replaces fd 2 with the journal stream). It is
+            // drained by a thread, so it can never block anything.
+            .stderr(Stdio::piped());
         for var in &spec.env_remove {
             cmd.env_remove(var);
         }
@@ -172,6 +199,17 @@ pub fn start(spec: RunSpec, tx: Sender<RunEvent>) {
                 return;
             }
         };
+        let launcher_err = child.stderr.take().map(|mut err| {
+            let (etx, erx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = (&mut err).take(4096).read_to_end(&mut buf);
+                let _ = etx.send(String::from_utf8_lossy(&buf).trim().to_string());
+                // Keep draining (never expected) so a writer can't block.
+                let _ = std::io::copy(&mut err, &mut std::io::sink());
+            });
+            erx
+        });
         info!(unit = %spec.unit, pid = child.id(), "run started");
         let _ = tx.send(RunEvent::Started {
             run: spec.run,
@@ -186,9 +224,7 @@ pub fn start(spec: RunSpec, tx: Sender<RunEvent>) {
             }
         };
         info!(unit = %spec.unit, ?outcome, "run exited");
-        // SIGTERM/SIGKILL means it was stopped (by us or the user): no error to show.
-        let stopped = matches!(outcome, Outcome::Signaled(libc::SIGTERM | libc::SIGKILL));
-        let log_tail = if outcome == Outcome::Success || stopped {
+        let log_tail = if outcome == Outcome::Success || outcome.is_stop() {
             String::new()
         } else {
             // journald ingests asynchronously; retry briefly (a run that printed
@@ -200,6 +236,13 @@ pub fn start(spec: RunSpec, tx: Sender<RunEvent>) {
                 if !tail.is_empty() {
                     break;
                 }
+            }
+            if tail.is_empty() {
+                // Nothing in the journal: the scope or systemd-cat may have
+                // failed before the target ran (e.g. command not found).
+                tail = launcher_err
+                    .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+                    .unwrap_or_default();
             }
             tail
         };
@@ -225,21 +268,42 @@ pub fn watch(run: RunId, unit: String, tx: Sender<RunEvent>) {
 }
 
 /// Stop a run's scope: SIGTERM to every process, SIGKILL after TimeoutStopSec.
-pub fn stop(unit: String, pid: Option<u32>) {
+/// `live_pid` must only be given while the direct child has not exited yet
+/// (it is the fallback target if systemd cannot stop the scope).
+pub fn stop(run: RunId, unit: String, live_pid: Option<u32>, tx: Sender<RunEvent>) {
     thread::spawn(move || {
         info!(%unit, "stopping");
-        let ok = Command::new("systemctl")
-            .args(["--user", "stop", "--"])
-            .arg(&unit)
-            .stdin(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok && let Some(pid) = pid {
-            warn!(%unit, pid, "systemctl stop failed, sending SIGTERM to the direct child");
-            // SAFETY: plain kill(2) on a pid we spawned.
+        let mut error = String::new();
+        // Retry briefly: right after Run, systemd-run may not have registered
+        // the scope yet ("Unit ... not loaded").
+        for attempt in 0..5 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(300));
+            }
+            match Command::new("systemctl")
+                .args(["--user", "stop", "--"])
+                .arg(&unit)
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(o) if o.status.success() => return,
+                Ok(o) => error = String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => error = e.to_string(),
+            }
+        }
+        if control_group(&unit).is_none() {
+            // Ended by itself in the meantime: ScopeEmpty/Exited report it.
+            return;
+        }
+        if let Some(pid) = live_pid {
+            warn!(%unit, pid, %error, "systemctl stop failed, sending SIGTERM to the direct child");
+            // SAFETY: plain kill(2) on our own, not yet reaped, child.
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
+        } else {
+            warn!(%unit, %error, "systemctl stop failed");
+            let _ = tx.send(RunEvent::StopFailed { run, error });
         }
     });
 }
@@ -264,14 +328,19 @@ pub fn find_existing(names: Names, tx: Sender<RunEvent>) {
             return;
         };
         let text = String::from_utf8_lossy(&out.stdout);
-        // Newest last: unit names end in a millisecond timestamp.
-        let mut units: Vec<&str> = text
+        // Newest = largest millisecond stamp.
+        let newest = text
             .lines()
             .filter_map(|l| l.split_whitespace().next())
-            .filter(|u| names.owns_unit(u))
-            .collect();
-        units.sort();
-        if let Some(unit) = units.last() {
+            .filter_map(|u| names.toggle_stamp(u).map(|stamp| (stamp, u)))
+            .max_by_key(|(stamp, _)| {
+                stamp
+                    .split('_')
+                    .next()
+                    .and_then(|ms| ms.parse::<u128>().ok())
+                    .unwrap_or(0)
+            });
+        if let Some((_, unit)) = newest {
             let _ = tx.send(RunEvent::Found {
                 unit: unit.to_string(),
             });
@@ -279,15 +348,19 @@ pub fn find_existing(names: Names, tx: Sender<RunEvent>) {
     });
 }
 
-/// Fire-and-forget helper for auxiliary windows (log viewer, editor fallback).
-pub fn spawn_detached(argv: Vec<OsString>) {
+/// Fire-and-forget helper for auxiliary windows (log viewer, editor): own
+/// scope, so they survive tray restarts.
+pub fn spawn_detached(argv: Vec<OsString>, env_remove: Vec<String>) {
     thread::spawn(move || {
-        let status = Command::new("systemd-run")
-            .args(["--user", "--scope", "--collect", "--quiet", "--"])
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(["--user", "--scope", "--collect", "--quiet", "--"])
             .args(&argv)
             .current_dir(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")))
-            .stdin(Stdio::null())
-            .status();
+            .stdin(Stdio::null());
+        for var in &env_remove {
+            cmd.env_remove(var);
+        }
+        let status = cmd.status();
         if let Err(e) = status {
             warn!("could not spawn {argv:?}: {e}");
         }
@@ -296,7 +369,8 @@ pub fn spawn_detached(argv: Vec<OsString>) {
 
 fn wait_scope_empty(unit: &str) {
     // By the time the direct child has exited, systemd-run has registered the
-    // scope, so it is either active or already gone; no need to retry.
+    // scope, so it either still has a cgroup or is already gone. A
+    // "deactivating" scope (being stopped) still has processes: keep polling.
     let Some(cgroup) = control_group(unit) else {
         return;
     };
@@ -310,29 +384,16 @@ fn wait_scope_empty(unit: &str) {
     }
 }
 
+/// The unit's cgroup path, or None if the unit is gone / has no processes.
 fn control_group(unit: &str) -> Option<String> {
     let out = Command::new("systemctl")
-        .args([
-            "--user",
-            "show",
-            "--property=ActiveState,ControlGroup",
-            "--",
-        ])
+        .args(["--user", "show", "--property=ControlGroup", "--value", "--"])
         .arg(unit)
         .stdin(Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut active = false;
-    let mut cgroup = None;
-    for line in text.lines() {
-        match line.split_once('=') {
-            Some(("ActiveState", v)) => active = v == "active" || v == "activating",
-            Some(("ControlGroup", v)) if !v.is_empty() => cgroup = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    if active { cgroup } else { None }
+    let cgroup = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!cgroup.is_empty()).then_some(cgroup)
 }
 
 /// Last lines printed by one run. systemd-run and systemd-cat both exec, so the
@@ -425,9 +486,53 @@ mod tests {
     fn unit_ownership_does_not_cross_ids() {
         let a = Names::new("claude");
         let b = Names::new("claude-scratchpad");
-        let unit_b = b.new_unit();
-        assert!(b.owns_unit(&unit_b));
-        assert!(!a.owns_unit(&unit_b));
+        let unit_b = b.new_unit(true);
+        assert!(b.toggle_stamp(&unit_b).is_some());
+        assert!(a.toggle_stamp(&unit_b).is_none());
+        // Task/Launch units are never re-attached.
+        assert!(b.toggle_stamp(&b.new_unit(false)).is_none());
+        // First-release names (no marker) count as Toggle.
+        assert!(
+            b.toggle_stamp("bash-toggle-claude_scratchpad-1797863616855_0_0.scope")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn id_validation() {
+        assert!(valid_id("claude-scratchpad"));
+        assert!(valid_id("app0"));
+        for bad in ["", "my cam", "cámara", "a_b", "a.b", "-x", &"x".repeat(65)] {
+            assert!(!valid_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn itest_missing_command_reports_launcher_error() {
+        let names = Names::new("itest");
+        let (tx, rx) = mpsc::channel();
+        start(
+            RunSpec {
+                run: 1,
+                unit: names.new_unit(false),
+                log_tag: names.log_tag(),
+                argv: vec!["/nonexistent/command".into()],
+                track_scope: false,
+                env_remove: vec![],
+            },
+            tx,
+        );
+        assert!(matches!(next(&rx, 5), RunEvent::Started { .. }));
+        match next(&rx, 10) {
+            RunEvent::Exited {
+                outcome, log_tail, ..
+            } => {
+                assert_ne!(outcome, Outcome::Success);
+                assert!(log_tail.contains("No such file"), "tail: {log_tail:?}");
+            }
+            e => panic!("unexpected {e:?}"),
+        }
     }
 
     // --- Integration tests against the real systemd user manager. ---
@@ -437,7 +542,7 @@ mod tests {
 
     fn run_bash(script: &str, track_scope: bool) -> (String, mpsc::Receiver<RunEvent>) {
         let names = Names::new("itest");
-        let unit = names.new_unit();
+        let unit = names.new_unit(track_scope);
         let (tx, rx) = mpsc::channel();
         start(
             RunSpec {
@@ -520,7 +625,8 @@ mod tests {
             e => panic!("unexpected {e:?}"),
         };
         thread::sleep(Duration::from_millis(500));
-        stop(unit, Some(pid));
+        let (stx, _srx) = mpsc::channel();
+        stop(1, unit, Some(pid), stx);
         assert!(matches!(
             next(&rx, 10),
             RunEvent::Exited {

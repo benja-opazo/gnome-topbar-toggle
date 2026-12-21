@@ -14,13 +14,16 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 const FLASH_OK: Duration = Duration::from_millis(1500);
 const FLASH_ERR: Duration = Duration::from_secs(2);
+/// Launch mode only reports failures that happen this soon after starting;
+/// later exits are the launched app's own business.
+const LAUNCH_FAILURE_WINDOW: Duration = Duration::from_secs(10);
 
 /// What the instance is doing right now. Every run has a unique id; events
 /// from any run that is no longer current are ignored, so late timers/threads
@@ -30,6 +33,7 @@ enum Phase {
     Running {
         run: RunId,
         unit: String,
+        /// Direct child's pid while it is alive (None once reaped).
         pid: Option<u32>,
         mode: Mode,
         stopping: bool,
@@ -51,8 +55,11 @@ struct App {
     phase: Phase,
     flash: Option<(Visual, glib::SourceId)>,
     next_run: RunId,
-    /// Last Launch-mode run, to report a failure that happens right after start.
-    last_launch: Option<RunId>,
+    /// Last Launch-mode run and when it started, to report a failure that
+    /// happens right after start.
+    last_launch: Option<(RunId, Instant)>,
+    /// The config file exists but could not be read: never overwrite it.
+    read_only: bool,
     tray: TrayIcon,
     items: MenuItems,
     tx: Sender<RunEvent>,
@@ -68,18 +75,26 @@ fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let id = match args.as_slice() {
-        [_, cmd, id] if cmd == "run" => id.clone(),
-        [_, cmd, id] if cmd == "install" => std::process::exit(install::install(id)),
-        [_, id] if !id.starts_with('-') && id != "run" && id != "install" => id.clone(),
-        _ => {
-            eprintln!(
-                "Usage:\n  gnome-topbar-toggle [run] <id>     start the tray toggle <id>\n  \
-                 gnome-topbar-toggle install <id>   install and start a systemd user service for <id>"
-            );
-            std::process::exit(2);
-        }
+    let usage = || -> ! {
+        eprintln!(
+            "Usage:\n  gnome-topbar-toggle [run] <id>     start the tray toggle <id>\n  \
+             gnome-topbar-toggle install <id>   install and start a systemd user service for <id>\n\n\
+             <id>: letters, digits and '-' (max 64)"
+        );
+        std::process::exit(2);
     };
+    let (cmd, id) = match args.as_slice() {
+        [_, cmd, id] if cmd == "run" || cmd == "install" => (cmd.as_str(), id.clone()),
+        [_, id] if id != "run" && id != "install" => ("run", id.clone()),
+        _ => usage(),
+    };
+    if !runner::valid_id(&id) {
+        eprintln!("Invalid id {id:?}");
+        usage();
+    }
+    if cmd == "install" {
+        std::process::exit(install::install(&id));
+    }
     info!("Starting gnome-topbar-toggle with ID: {id}");
 
     // The tray (and the emoji picker positioned at the pointer) needs X11, but
@@ -146,6 +161,7 @@ fn main() {
         flash: None,
         next_run: 1,
         last_launch: None,
+        read_only: matches!(&outcome, LoadOutcome::Corrupt { backup: None, .. }),
         tray,
         items,
         tx: tx.clone(),
@@ -160,9 +176,10 @@ fn main() {
             "Right-click the icon → Choose Script… or Choose Application…",
         ),
         LoadOutcome::Corrupt { backup, error } => {
-            let where_ = backup
-                .map(|b| format!("A copy was kept at {}.", b.display()))
-                .unwrap_or_default();
+            let where_ = match backup {
+                Some(b) => format!("A copy was kept at {}.", b.display()),
+                None => "Changes will not be saved until the file is fixed.".into(),
+            };
             warn!("config unreadable: {error}");
             app.borrow().notify(
                 "Configuration could not be read",
@@ -334,6 +351,14 @@ impl App {
     }
 
     fn save(&self) {
+        if self.read_only {
+            warn!("config is unreadable on disk; not overwriting it");
+            self.notify(
+                "Configuration not saved",
+                "The config file could not be read at startup, so it is not overwritten.",
+            );
+            return;
+        }
         if let Err(e) = self.config.save(&self.id) {
             error!("could not save config: {e}");
             self.notify("Could not save configuration", &e.to_string());
@@ -387,29 +412,27 @@ impl App {
     }
 
     fn on_action(app: &Shared) {
-        let (unit, pid) = {
-            let mut a = app.borrow_mut();
-            match &mut a.phase {
-                Phase::Running { stopping: true, .. } => return,
-                Phase::Running {
-                    unit,
-                    pid,
-                    stopping,
-                    ..
-                } => {
-                    *stopping = true;
-                    let r = (unit.clone(), *pid);
-                    a.refresh_ui();
-                    r
-                }
-                Phase::Idle => {
-                    drop(a);
-                    App::start(app);
-                    return;
-                }
+        let mut a = app.borrow_mut();
+        let (run, unit, pid) = match &mut a.phase {
+            Phase::Running { stopping: true, .. } => return,
+            Phase::Running {
+                run,
+                unit,
+                pid,
+                stopping,
+                ..
+            } => {
+                *stopping = true;
+                (*run, unit.clone(), *pid)
+            }
+            Phase::Idle => {
+                drop(a);
+                App::start(app);
+                return;
             }
         };
-        runner::stop(unit, pid);
+        a.refresh_ui();
+        runner::stop(run, unit, pid, a.tx.clone());
     }
 
     fn build_argv(&self) -> Result<Vec<OsString>, String> {
@@ -441,8 +464,8 @@ impl App {
         };
         let run = a.next_run;
         a.next_run += 1;
-        let unit = a.names.new_unit();
         let mode = a.config.mode;
+        let unit = a.names.new_unit(mode == Mode::Toggle);
         info!(run, %unit, ?mode, ?argv, "starting");
         runner::start(
             RunSpec {
@@ -456,7 +479,7 @@ impl App {
             a.tx.clone(),
         );
         if mode == Mode::Launch {
-            a.last_launch = Some(run);
+            a.last_launch = Some((run, Instant::now()));
         } else {
             a.phase = Phase::Running {
                 run,
@@ -468,6 +491,12 @@ impl App {
             };
         }
         a.refresh_ui();
+    }
+
+    /// Is `run` the last Launch run, still inside its failure-report window?
+    fn recent_launch(&self, run: RunId) -> bool {
+        self.last_launch
+            .is_some_and(|(r, t)| r == run && t.elapsed() < LAUNCH_FAILURE_WINDOW)
     }
 
     fn current_run(&self) -> Option<RunId> {
@@ -489,15 +518,18 @@ impl App {
                 {
                     *p = Some(pid);
                 }
-                if a.last_launch == Some(run) {
+                if a.recent_launch(run) {
                     drop(a);
                     App::set_flash(app, Visual::Ok, FLASH_OK);
                 }
             }
             RunEvent::SpawnFailed { run, error } => {
-                if is_current(&a, run) || a.last_launch == Some(run) {
+                let current = is_current(&a, run);
+                if current || a.recent_launch(run) {
                     a.notify("Could not start", &error);
-                    a.phase = Phase::Idle;
+                    if current {
+                        a.phase = Phase::Idle;
+                    }
                     drop(a);
                     App::set_flash(app, Visual::Error, FLASH_ERR);
                 }
@@ -507,12 +539,14 @@ impl App {
                 outcome,
                 log_tail,
             } => {
-                let failed = outcome != Outcome::Success;
+                // A stop (ours or anyone's SIGTERM/SIGKILL) is not a failure.
+                let failed = outcome != Outcome::Success && !outcome.is_stop();
                 if is_current(&a, run) {
                     let Phase::Running {
                         mode,
                         stopping,
                         exit,
+                        pid,
                         ..
                     } = &mut a.phase
                     else {
@@ -520,20 +554,22 @@ impl App {
                     };
                     let (mode, stopping) = (*mode, *stopping);
                     *exit = Some(outcome);
+                    // Reaped: the pid may be reused, never signal it again.
+                    *pid = None;
                     if failed && !stopping {
                         a.notify_failure(outcome, &log_tail);
                     }
                     // Toggle waits for ScopeEmpty; Task is done when the script is.
                     if mode == Mode::Task {
                         a.phase = Phase::Idle;
-                        if stopping {
+                        if stopping || outcome.is_stop() {
                             a.refresh_ui();
                         } else {
                             drop(a);
                             App::flash_outcome(app, outcome);
                         }
                     }
-                } else if a.last_launch == Some(run) && failed {
+                } else if failed && a.recent_launch(run) {
                     a.notify_failure(outcome, &log_tail);
                     drop(a);
                     App::set_flash(app, Visual::Error, FLASH_ERR);
@@ -547,11 +583,22 @@ impl App {
                     return;
                 };
                 a.phase = Phase::Idle;
-                if stopping {
+                if stopping || exit.is_some_and(Outcome::is_stop) {
                     a.refresh_ui();
                 } else {
                     drop(a);
                     App::flash_outcome(app, exit.unwrap_or(Outcome::Success));
+                }
+            }
+            RunEvent::StopFailed { run, error } => {
+                if let Phase::Running {
+                    run: cur, stopping, ..
+                } = &mut a.phase
+                    && *cur == run
+                {
+                    *stopping = false;
+                    a.notify("Could not stop", &error);
+                    a.refresh_ui();
                 }
             }
             RunEvent::Found { unit } => {
@@ -599,14 +646,14 @@ impl App {
         let Some(Target::Script { path }) = &self.config.target else {
             return;
         };
-        let file = gio::File::for_path(path);
-        let launched = gio::AppInfo::default_for_type("text/plain", false)
-            .map(|editor| editor.launch(&[file], None::<&gio::AppLaunchContext>));
-        match launched {
-            Some(Ok(())) => {}
-            Some(Err(e)) => self.notify("Could not open editor", &e.to_string()),
-            None => runner::spawn_detached(vec!["xdg-open".into(), path.into()]),
-        }
+        // Launch through our own detached scope (not GIO's plain fork) so the
+        // editor survives tray restarts and gets the session environment.
+        let editor = gio::AppInfo::default_for_type("text/plain", false)
+            .and_then(|e| e.commandline())
+            .and_then(|cmd| runner::exec_argv(cmd.as_os_str()).ok());
+        let mut argv = editor.unwrap_or_else(|| vec!["xdg-open".into()]);
+        argv.push(path.into());
+        runner::spawn_detached(argv, self.env_remove.clone());
     }
 
     fn show_log(&self) {
@@ -624,7 +671,7 @@ impl App {
         .into_iter()
         .map(OsString::from)
         .collect();
-        runner::spawn_detached(argv);
+        runner::spawn_detached(argv, self.env_remove.clone());
     }
 }
 
@@ -655,8 +702,10 @@ mod install {
     fn run(id: &str) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe = exe.to_str().ok_or("executable path is not UTF-8")?;
-        if exe.contains(char::is_whitespace) {
-            return Err(format!("executable path contains spaces: {exe}"));
+        if exe.contains(char::is_whitespace) || exe.contains(['%', '$', '\\', '"', '\'']) {
+            return Err(format!(
+                "executable path has characters systemd would interpret: {exe}"
+            ));
         }
         let dir = dirs::config_dir()
             .ok_or("no config dir")?
@@ -676,13 +725,28 @@ mod install {
              [Install]\n\
              WantedBy=graphical-session.target\n"
         );
-        fs::write(dir.join(UNIT), unit).map_err(|e| e.to_string())?;
+        let path = dir.join(UNIT);
+        if let Ok(old) = fs::read_to_string(&path)
+            && old != unit
+        {
+            eprintln!(
+                "note: updating the shared {UNIT}; every instance will use {exe} from its next start"
+            );
+        }
+        fs::write(&path, unit).map_err(|e| e.to_string())?;
+
+        // Units from before the template (one hand-written file per id).
+        let legacy = format!("gnome-topbar-toggle-{id}.service");
+        if dir.join(&legacy).exists() {
+            eprintln!("disabling the old per-instance unit {legacy}");
+            systemctl(&["disable", "--now", &legacy])?;
+        }
+
         systemctl(&["daemon-reload"])?;
-        systemctl(&[
-            "enable",
-            "--now",
-            &format!("gnome-topbar-toggle@{id}.service"),
-        ])
+        let instance = format!("gnome-topbar-toggle@{id}.service");
+        systemctl(&["enable", &instance])?;
+        // restart (not start) so an already running instance picks up changes.
+        systemctl(&["restart", &instance])
     }
 
     fn systemctl(args: &[&str]) -> Result<(), String> {

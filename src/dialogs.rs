@@ -98,20 +98,26 @@ pub fn choose_app(on_pick: impl Fn(String) + 'static) {
     }
     let rows = Rc::new(rows);
 
-    {
+    let apply_filter = {
         let rows = Rc::clone(&rows);
-        search.connect_search_changed(move |s| {
-            let q = s.text().to_lowercase();
+        Rc::new(move |query: &str| {
+            let q = query.trim().to_lowercase();
             for (row, hay) in rows.iter() {
-                row.set_visible(q.is_empty() || hay.contains(q.trim()));
+                row.set_visible(q.is_empty() || hay.contains(&q));
             }
-        });
+        })
+    };
+    {
+        let apply_filter = Rc::clone(&apply_filter);
+        search.connect_search_changed(move |s| apply_filter(&s.text()));
     }
     {
         let list = list.clone();
         let rows = Rc::clone(&rows);
-        // Enter in the search box selects the first visible match.
-        search.connect_activate(move |_| {
+        // Enter selects the first match. search-changed is delayed ~150 ms but
+        // activate is not, so filter with the current text first.
+        search.connect_activate(move |s| {
+            apply_filter(&s.text());
             if let Some((row, _)) = rows.iter().find(|(r, _)| r.is_visible()) {
                 list.select_row(Some(row));
                 row.activate();
@@ -129,7 +135,8 @@ pub fn choose_app(on_pick: impl Fn(String) + 'static) {
 
     dialog.connect_response(move |d, resp| {
         if resp == gtk::ResponseType::Accept
-            && let Some(row) = list.selected_row()
+            // A selected row hidden by the search filter does not count.
+            && let Some(row) = list.selected_row().filter(|r| r.is_visible())
         {
             on_pick(row.widget_name().to_string());
         }
