@@ -49,8 +49,7 @@ impl EmojiPicker {
 
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
-        let scrolled =
-            gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
+        let scrolled = gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
         let scroller = SmoothScroller::new(scrolled.vadjustment());
         scroller.attach(&scrolled);
         scrolled.set_propagate_natural_height(true);
@@ -137,7 +136,8 @@ impl EmojiPicker {
         }
 
         *self.suppress_hide.lock().unwrap() = true;
-        self.window.move_(x - self.config.window_width / 2, y - 100);
+        let (wx, wy) = self.clamp_to_monitor(x - self.config.window_width / 2, y - 100, x, y);
+        self.window.move_(wx, wy);
         self.window.show_all();
 
         let win = self.window.clone();
@@ -148,6 +148,24 @@ impl EmojiPicker {
             glib::ControlFlow::Break
         });
         *self.pending_present.lock().unwrap() = Some(source_id);
+    }
+
+    /// Keep the whole window inside the work area of the monitor under (px, py).
+    fn clamp_to_monitor(&self, x: i32, y: i32, px: i32, py: i32) -> (i32, i32) {
+        let Some(display) = gtk::gdk::Display::default() else {
+            return (x, y);
+        };
+        let Some(monitor) = display
+            .monitor_at_point(px, py)
+            .or_else(|| display.primary_monitor())
+        else {
+            return (x, y);
+        };
+        let area = monitor.workarea();
+        let (w, h) = (self.config.window_width, self.config.window_height);
+        let max_x = (area.x() + area.width() - w).max(area.x());
+        let max_y = (area.y() + area.height() - h).max(area.y());
+        (x.clamp(area.x(), max_x), y.clamp(area.y(), max_y))
     }
 
     pub fn hide(&self) {
@@ -260,7 +278,13 @@ fn build_category_section(
     flowbox.set_selection_mode(gtk::SelectionMode::None);
 
     for emoji_str in list {
-        add_emoji_button(&flowbox, emoji_str, Arc::clone(on_select), window.clone(), config.button_size);
+        add_emoji_button(
+            &flowbox,
+            emoji_str,
+            Arc::clone(on_select),
+            window.clone(),
+            config.button_size,
+        );
     }
 
     let label = gtk::Label::new(None);

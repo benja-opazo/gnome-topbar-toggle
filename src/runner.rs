@@ -186,13 +186,15 @@ pub fn start(spec: RunSpec, tx: Sender<RunEvent>) {
             }
         };
         info!(unit = %spec.unit, ?outcome, "run exited");
-        let log_tail = if outcome == Outcome::Success {
+        // SIGTERM/SIGKILL means it was stopped (by us or the user): no error to show.
+        let stopped = matches!(outcome, Outcome::Signaled(libc::SIGTERM | libc::SIGKILL));
+        let log_tail = if outcome == Outcome::Success || stopped {
             String::new()
         } else {
             // journald ingests asynchronously; retry briefly (a run that printed
-            // nothing just yields an empty tail after ~2 s).
+            // nothing just yields an empty tail after ~1 s).
             let mut tail = String::new();
-            for _ in 0..10 {
+            for _ in 0..5 {
                 thread::sleep(Duration::from_millis(200));
                 tail = log_tail(&spec.log_tag, child.id(), since);
                 if !tail.is_empty() {

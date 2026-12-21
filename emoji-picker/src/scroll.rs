@@ -44,8 +44,11 @@ impl SmoothScroller {
         } else {
             current_val
         };
-        let new_target = (base_y + delta * 160.0)
-            .clamp(self.adj.lower(), self.adj.upper() - self.adj.page_size());
+        // max() guards against upper - page_size < lower (content shorter than the
+        // viewport), where f64::clamp would panic.
+        let lower = self.adj.lower();
+        let upper = (self.adj.upper() - self.adj.page_size()).max(lower);
+        let new_target = (base_y + delta * 160.0).clamp(lower, upper);
 
         *data = AnimData {
             start_y: current_val,
